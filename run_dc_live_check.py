@@ -102,19 +102,17 @@ def get_trade_counts(days: int):
 
         # Last N days
         cur.execute("""
-            SELECT COUNT(*) FROM trades
-            WHERE opened_at >= %s
-              AND signal_type = 'MINI_ASYM'
-              AND entry_type = 'T1'
+            SELECT COUNT(DISTINCT (symbol, side, entry_price)) FROM trades
+            WHERE time >= %s
+              AND mode = 'MINI_ASYM'
         """, (cut1.isoformat(),))
         recent = cur.fetchone()[0]
 
         # Prior N days
         cur.execute("""
-            SELECT COUNT(*) FROM trades
-            WHERE opened_at >= %s AND opened_at < %s
-              AND signal_type = 'MINI_ASYM'
-              AND entry_type = 'T1'
+            SELECT COUNT(DISTINCT (symbol, side, entry_price)) FROM trades
+            WHERE time >= %s AND time < %s
+              AND mode = 'MINI_ASYM'
         """, (cut2.isoformat(), cut1.isoformat()))
         prior = cur.fetchone()[0]
 
@@ -127,13 +125,12 @@ def get_recent_trades(days: int):
     with db_conn() as conn:
         cur = conn.cursor()
         cur.execute("""
-            SELECT t.symbol, t.side, t.entry_price, t.opened_at,
+            SELECT t.symbol, t.side, t.entry_price, t.time,
                    t.outcome, t.pnl_pct
             FROM trades t
-            WHERE t.opened_at >= %s
-              AND t.signal_type = 'MINI_ASYM'
-              AND t.entry_type = 'T1'
-            ORDER BY t.opened_at DESC
+            WHERE t.time >= %s
+              AND t.mode = 'MINI_ASYM'
+            ORDER BY t.time DESC
             LIMIT 20
         """, (since.isoformat(),))
         return cur.fetchall()
