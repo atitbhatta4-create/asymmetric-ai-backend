@@ -4,6 +4,7 @@ import asyncio
 import gc
 import json
 import os
+import random
 import secrets
 import time
 import threading
@@ -579,6 +580,37 @@ def init_db() -> None:
 
         _set_default("signup_enabled", "true")
         _set_default("seat_capacity", "50")
+
+        # equity_adjustments — deposits tracked separately to keep equity curve and win-rate clean
+        cur.execute(f"""
+        CREATE TABLE IF NOT EXISTS equity_adjustments (
+            id            {_serial},
+            email         TEXT NOT NULL,
+            type          TEXT NOT NULL DEFAULT 'deposit',
+            amount        REAL NOT NULL,
+            equity_before REAL NOT NULL,
+            equity_after  REAL NOT NULL,
+            note          TEXT NOT NULL DEFAULT '',
+            created_at    TEXT NOT NULL,
+            created_by    TEXT NOT NULL
+        )
+        """)
+        cur.execute("CREATE INDEX IF NOT EXISTS ix_eq_adj_email ON equity_adjustments(email, created_at DESC)")
+
+        # account_number — unique 6-digit ID per user
+        cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS account_number TEXT DEFAULT NULL")
+        cur.execute("SELECT email FROM users WHERE account_number IS NULL")
+        _users_no_num = [r["email"] for r in cur.fetchall()]
+        for _uemail in _users_no_num:
+            for _retry in range(50):
+                _num = str(random.randint(100000, 999999))
+                cur.execute("SELECT 1 FROM users WHERE account_number = %s", (_num,))
+                if not cur.fetchone():
+                    cur.execute(
+                        "UPDATE users SET account_number = %s WHERE email = %s AND account_number IS NULL",
+                        (_num, _uemail),
+                    )
+                    break
 
         conn.commit()
 

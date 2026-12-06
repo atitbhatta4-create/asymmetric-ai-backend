@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from dataclasses import asdict
 from datetime import datetime
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel
@@ -33,6 +33,11 @@ class AdminSettingsIn(BaseModel):
 
 class AdminNotesIn(BaseModel):
     notes: str
+
+
+class AdjustBalanceIn(BaseModel):
+    amount: float
+    note: str = ""
 
 
 # ── Analytics helper ───────────────────────────────────────────────────────────
@@ -123,14 +128,62 @@ def admin_stop_runner(email: str, admin=Depends(_require_admin)):
 
 @admin_router.post("/admin/reset-user")
 def admin_reset_user(email: str, admin=Depends(_require_admin)):
-    from user_state import ensure_user_state, set_equity, get_session_id, set_session_id
+    from user_state import ensure_user_state, get_equity, set_equity, get_session_id, set_session_id
     email = (email or "").strip().lower()
     if not email:
         raise HTTPException(status_code=400, detail="email required")
     ensure_user_state(email)
+    equity_before = get_equity(email)
     set_equity(email, START_EQUITY)
     set_session_id(email, get_session_id(email) + 1)
+    with db_conn() as conn:
+        cur = conn.cursor()
+        cur.execute(
+            """INSERT INTO equity_adjustments(email, type, amount, equity_before, equity_after, note, created_at, created_by)
+               VALUES(%s,%s,%s,%s,%s,%s,%s,%s)""",
+            (email, "reset", START_EQUITY - equity_before, equity_before, START_EQUITY,
+             "Admin reset to start equity", _now_utc_str(), admin),
+        )
+        conn.commit()
     return {"ok": True, "reset_user": email, "equity": START_EQUITY}
+
+
+@admin_router.post("/admin/user/{email}/adjust-balance")
+def admin_adjust_balance(email: str, payload: AdjustBalanceIn, admin=Depends(_require_admin)):
+    """Add or subtract balance for a user. Tracked in equity_adjustments so it never shows as a win/loss."""
+    from user_state import get_equity, set_equity
+    from fastapi import HTTPException
+    email = (email or "").strip().lower()
+    if not email:
+        raise HTTPException(status_code=400, detail="email required")
+    if payload.amount == 0:
+        raise HTTPException(status_code=400, detail="amount cannot be zero")
+
+    equity_before = get_equity(email)
+    equity_after = round(equity_before + payload.amount, 2)
+    if equity_after < 0:
+        raise HTTPException(status_code=400, detail="Cannot reduce equity below zero")
+
+    set_equity(email, equity_after)
+
+    adj_type = "deposit" if payload.amount > 0 else "withdrawal"
+    with db_conn() as conn:
+        cur = conn.cursor()
+        cur.execute(
+            """INSERT INTO equity_adjustments(email, type, amount, equity_before, equity_after, note, created_at, created_by)
+               VALUES(%s,%s,%s,%s,%s,%s,%s,%s)""",
+            (email, adj_type, payload.amount, equity_before, equity_after,
+             payload.note or "", _now_utc_str(), admin),
+        )
+        conn.commit()
+
+    return {
+        "ok": True,
+        "type": adj_type,
+        "amount": payload.amount,
+        "equity_before": equity_before,
+        "equity_after": equity_after,
+    }
 
 
 @admin_router.get("/admin/users")
@@ -147,21 +200,21 @@ def admin_users(
         if qn:
             cur.execute(
                 """
-                SELECT u.email, u.created_at,
+                SELECT u.email, u.created_at, u.account_number,
                        COALESCE(s.equity, 0) AS equity,
                        COALESCE(s.session_id, 0) AS session_id
                 FROM users u
                 LEFT JOIN user_state s ON s.email = u.email
-                WHERE LOWER(u.email) LIKE %s
+                WHERE LOWER(u.email) LIKE %s OR u.account_number = %s
                 ORDER BY u.created_at DESC
                 LIMIT %s
                 """,
-                (f"%{qn}%", int(limit)),
+                (f"%{qn}%", qn, int(limit)),
             )
         else:
             cur.execute(
                 """
-                SELECT u.email, u.created_at,
+                SELECT u.email, u.created_at, u.account_number,
                        COALESCE(s.equity, 0) AS equity,
                        COALESCE(s.session_id, 0) AS session_id
                 FROM users u
@@ -206,6 +259,7 @@ def admin_users(
 
             out.append({
                 "email": email,
+                "account_number": r.get("account_number") or "",
                 "created_at": r["created_at"],
                 "equity": float(r["equity"]),
                 "session_id": int(r["session_id"]),
@@ -234,7 +288,7 @@ def admin_user_details(
 
     with db_conn() as conn:
         cur = conn.cursor()
-        cur.execute("SELECT email, created_at FROM users WHERE email=%s", (email,))
+        cur.execute("SELECT email, created_at, account_number FROM users WHERE email=%s", (email,))
         u = cur.fetchone()
         if not u:
             raise HTTPException(status_code=404, detail="User not found")
@@ -260,7 +314,7 @@ def admin_user_details(
 
     return {
         "ok": True,
-        "user": {"email": u["email"], "created_at": u["created_at"]},
+        "user": {"email": u["email"], "account_number": u.get("account_number") or "", "created_at": u["created_at"]},
         "state": {"equity": equity, "session_id": session_id},
         "exchange": {
             "connected": bool(ex),
@@ -348,6 +402,15 @@ def admin_user_portfolio(email: str, admin=Depends(_require_admin)):
     if not rows:
         return {"empty": True}
 
+    with db_conn() as conn2:
+        cur2 = conn2.cursor()
+        cur2.execute(
+            "SELECT type, amount, equity_before, equity_after, created_at "
+            "FROM equity_adjustments WHERE email=%s ORDER BY created_at ASC",
+            (email,),
+        )
+        adjustments = [dict(r) for r in cur2.fetchall()]
+
     def _parse_dt(s):
         s = str(s).strip()
         iso = s if "T" in s else s.replace(" ", "T")
@@ -374,9 +437,17 @@ def admin_user_portfolio(email: str, admin=Depends(_require_admin)):
     total_pnl = sum(pnls)
 
     first_eq = float(rows[0]["equity_after"]) - pnls[0]
-    eq_curve = [{"time": str(rows[0]["time"]), "equity": round(first_eq, 2)}]
+    eq_curve = [{"time": str(rows[0]["time"]), "equity": round(first_eq, 2), "event": "start"}]
     for t in rows:
-        eq_curve.append({"time": str(t["time"]), "equity": round(float(t["equity_after"]), 2)})
+        eq_curve.append({"time": str(t["time"]), "equity": round(float(t["equity_after"]), 2), "event": "trade"})
+    for adj in adjustments:
+        eq_curve.append({
+            "time": str(adj["created_at"]),
+            "equity": round(float(adj["equity_after"]), 2),
+            "event": adj["type"],
+            "amount": round(float(adj["amount"]), 2),
+        })
+    eq_curve.sort(key=lambda x: x["time"])
 
     peak = eq_curve[0]["equity"]
     max_dd = 0.0
@@ -405,7 +476,29 @@ def admin_user_portfolio(email: str, admin=Depends(_require_admin)):
         "monthly_pnl": [{"month": k, "pnl": round(v, 2)} for k, v in sorted(monthly.items())],
         "best_trade": {"symbol": best["symbol"], "pnl": round(float(best["unreal_pnl_value"]), 2), "time": str(best["time"])},
         "worst_trade": {"symbol": worst["symbol"], "pnl": round(float(worst["unreal_pnl_value"]), 2), "time": str(worst["time"])},
+        "balance_adjustments": [
+            {
+                "type": a["type"],
+                "amount": round(float(a["amount"]), 2),
+                "equity_before": round(float(a["equity_before"]), 2),
+                "equity_after": round(float(a["equity_after"]), 2),
+                "created_at": str(a["created_at"]),
+            }
+            for a in adjustments
+        ],
     }
+
+
+@admin_router.get("/admin/users/by-account/{account_number}")
+def admin_user_by_account(account_number: str, admin=Depends(_require_admin)):
+    """Look up a user by their 6-digit account number."""
+    with db_conn() as conn:
+        cur = conn.cursor()
+        cur.execute("SELECT email FROM users WHERE account_number = %s", (account_number.strip(),))
+        row = cur.fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="No user found with that account number")
+    return {"ok": True, "email": row["email"]}
 
 
 @admin_router.get("/admin/user/{email}/notes")
