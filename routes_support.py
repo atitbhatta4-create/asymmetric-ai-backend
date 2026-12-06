@@ -320,12 +320,14 @@ def admin_list_tickets(admin=Depends(_require_admin)):
     with db_conn() as conn:
         cur = conn.cursor()
         cur.execute("""
-            SELECT id, user_email, status, subject, created_at,
-                   last_user_msg_at, last_admin_reply_at
-            FROM support_tickets
+            SELECT t.id, t.user_email, t.status, t.subject, t.created_at,
+                   t.last_user_msg_at, t.last_admin_reply_at,
+                   u.account_number
+            FROM support_tickets t
+            LEFT JOIN users u ON u.email = t.user_email
             ORDER BY
-                CASE WHEN status = 'open' THEN 0 ELSE 1 END,
-                last_user_msg_at ASC
+                CASE WHEN t.status = 'open' THEN 0 ELSE 1 END,
+                t.last_user_msg_at ASC
         """)
         tickets = [dict(r) for r in cur.fetchall()]
 
@@ -340,6 +342,7 @@ def admin_list_tickets(admin=Depends(_require_admin)):
         result.append({
             "id": t["id"],
             "user_email": t["user_email"],
+            "account_number": t.get("account_number") or "",
             "status": t["status"],
             "subject": t["subject"],
             "created_at": str(t["created_at"]),

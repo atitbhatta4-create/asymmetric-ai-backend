@@ -678,12 +678,13 @@ def get_profile(user=Depends(require_user)):
     email = user["email"]
     with db_conn() as conn:
         cur = conn.cursor()
-        cur.execute("SELECT display_name FROM users WHERE email = %s", (email,))
+        cur.execute("SELECT display_name, account_number FROM users WHERE email = %s", (email,))
         row = cur.fetchone()
     name = (row["display_name"] if row and row["display_name"] else "").strip()
     if not name:
         name = email.split("@")[0]
-    return {"email": email, "display_name": name}
+    acct = (row["account_number"] if row and row["account_number"] else "").strip()
+    return {"email": email, "display_name": name, "account_number": acct}
 
 @app.post("/profile")
 def update_profile(payload: ProfileIn, user=Depends(require_user)):
