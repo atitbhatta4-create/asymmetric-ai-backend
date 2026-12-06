@@ -10,6 +10,7 @@ from datetime import datetime
 from typing import Dict, List, Optional, Literal
 from config import now_dubai, DUBAI_TZ
 from coin_params import get_coin_params
+from sentiment import apply_sentiment_gate
 
 RiskMode = Literal["ULTRA_SAFE", "SAFE", "NORMAL", "MINI_ASYM", "AGGRESSIVE"]
 
@@ -639,6 +640,93 @@ def _bollinger_bands(closes: List[float], period: int = 20, std_dev: float = 2.0
     return middle + std_dev * std, middle, middle - std_dev * std
 
 
+def donchian_channel(highs: List[float], lows: List[float], period: int = 20) -> Dict:
+    """
+    Donchian channel — where price sits within its own N-period range.
+
+    Returns:
+        upper    : highest high over last N candles
+        lower    : lowest low over last N candles
+        middle   : midpoint of channel
+        position : 0.0 (at lower) to 1.0 (at upper), based on last close
+        trend    : "UP" | "DOWN" | "RANGING"
+
+    Trend logic (used as regime gate):
+        position > 0.65 → price in upper 35% of channel → UP trend confirmed
+        position < 0.35 → price in lower 35% of channel → DOWN trend confirmed
+        0.35–0.65       → price in middle 30% → RANGING → block entry
+    """
+    if len(highs) < period or len(lows) < period:
+        return {"upper": None, "lower": None, "middle": None, "position": 0.5, "trend": "RANGING"}
+    upper  = max(highs[-period:])
+    lower  = min(lows[-period:])
+    middle = (upper + lower) / 2.0
+    span   = upper - lower
+    last_close = highs[-1]  # use last high as proxy if close not passed
+    position   = (last_close - lower) / span if span > 0 else 0.5
+    if position > 0.65:
+        trend = "UP"
+    elif position < 0.35:
+        trend = "DOWN"
+    else:
+        trend = "RANGING"
+    return {
+        "upper":    round(upper, 6),
+        "lower":    round(lower, 6),
+        "middle":   round(middle, 6),
+        "position": round(position, 3),
+        "trend":    trend,
+    }
+
+
+def donchian_regime_gate(
+    highs: List[float],
+    lows: List[float],
+    closes: List[float],
+    side: str,
+    period: int = 20,
+) -> tuple:
+    """
+    Gate for a proposed entry direction using Donchian channel.
+
+    Returns (allowed: bool, reason: str).
+    - LONG  allowed only when Donchian trend = UP (price in upper 35%)
+    - SHORT allowed only when Donchian trend = DOWN (price in lower 35%)
+    - RANGING blocks both directions
+    """
+    if len(highs) < period:
+        return True, ""  # not enough data — don't block
+
+    upper  = max(highs[-period:])
+    lower  = min(lows[-period:])
+    span   = upper - lower
+    pos    = (closes[-1] - lower) / span if span > 0 else 0.5
+
+    if pos > 0.65:
+        dc_trend = "UP"
+    elif pos < 0.35:
+        dc_trend = "DOWN"
+    else:
+        dc_trend = "RANGING"
+
+    if dc_trend == "RANGING":
+        return False, (
+            f"Donchian: price at {pos:.0%} of {period}-bar channel — "
+            f"ranging zone (35–65%). No directional edge."
+        )
+    if side == "LONG" and dc_trend == "DOWN":
+        return False, (
+            f"Donchian: price at {pos:.0%} of {period}-bar channel — "
+            f"downtrend. LONG blocked by regime gate."
+        )
+    if side == "SHORT" and dc_trend == "UP":
+        return False, (
+            f"Donchian: price at {pos:.0%} of {period}-bar channel — "
+            f"uptrend. SHORT blocked by regime gate."
+        )
+    return True, ""
+
+
 def get_4h_trend_direction(candles_4h: List[Dict]) -> str:
     """
     Returns 'BULLISH', 'BEARISH', or 'NEUTRAL' based on 4h EMA9 vs EMA21.
@@ -872,6 +960,16 @@ def _compute_signal_layers(
     weekly_klines: Optional[List[Dict]] = None,
     enable_weekly_gate: bool = False,
     enable_mr_4h_gate: bool = False,
+    enable_regime_gate: bool = False,
+    enable_step2_score: bool = False,
+    enable_dc_filter: bool = False,
+    enable_mr_signal: bool = True,       # MR ON/OFF backtest gate — default True (live behaviour)
+    enable_mr_4h_signal: bool = False,   # 4h MR variant — fires on 4h BB/RSI instead of 1h
+    enable_sentiment_filter: bool = False, # Step 7: F&G extreme gate
+    fng_score: Optional[int] = None,     # pre-fetched F&G score (0-100); None = no filter
+    score_floor: float = 0.0,
+    enable_pattern_gate: bool = False,   # require _raw_pat >= 0.65 (momentum+) to fire — blocks basic bullish/bearish closes
+    enable_pattern_boost: bool = False,  # upgrade grade B → A when _raw_pat >= 0.85 (hammer/engulfing/three_white_soldiers)
 ) -> Dict:
     """
     4-layer scored signal analysis.
@@ -932,18 +1030,62 @@ def _compute_signal_layers(
     # return the reversal signal instead of BLOCKED.
     _rev = _reversal_signal(klines, rsi, adx, atr) if enable_t16 else {"ok": False}
     _trend_4h = get_4h_trend_direction(higher_klines or []) if enable_mr_4h_gate else "NEUTRAL"
-    _mr  = _mean_reversion_signal(klines, rsi, adx, atr, trend_4h=_trend_4h)
+    _mr  = (
+        _mean_reversion_signal(klines, rsi, adx, atr, trend_4h=_trend_4h)
+        if enable_mr_signal else {"ok": False}
+    )
+
+    # 4h MR variant: Bollinger/RSI/ADX checks on 4h candles, TP/SL in 1h ATR units.
+    # Fires only inside the regime block (same as 1h MR) — not in TRENDING.
+    _mr_4h: Dict = {"ok": False}
+    if enable_mr_4h_signal and higher_klines and len(higher_klines) >= 25:
+        _h4_closes = [k["close"] for k in higher_klines]
+        _h4_highs  = [k["high"]  for k in higher_klines]
+        _h4_lows   = [k["low"]   for k in higher_klines]
+        _h4_rsi    = _rsi(_h4_closes, 14)
+        _h4_adx    = _adx(_h4_highs, _h4_lows, _h4_closes, 14)
+        # Pass 1h atr so tp_atr_override is expressed in 1h ATR units (backtester sizing)
+        _mr_4h = _mean_reversion_signal(higher_klines, _h4_rsi, _h4_adx, atr, trend_4h="NEUTRAL")
+        if _mr_4h.get("ok"):
+            _mr_4h["signal_type"] = "MR_4H"
+            _mr_4h["log"] = _mr_4h.get("log", "").replace("MEAN REVERSION:", "MR_4H (4h klines):")
 
     # ── Phase 4: Regime classification (before any layer scoring) ────────────
     regime_class = _classify_regime(highs, lows, closes, adx, atr_pct, _atr_slow_pct=_atr_slow_pct_pc)
-    if regime_class["block"]:
-        # Pick the highest-scoring alternative signal (T16 reversal or mean reversion)
+
+    # ── Regime gate (Step 1) — only trade in TRENDING regime ─────────────────
+    # When enable_regime_gate=True:
+    #   • MARGINAL is promoted to a hard block (normally just raises score bar)
+    #   • Donchian channel confirms direction before any entry is allowed
+    # Default OFF — existing behaviour preserved until backtest validates this.
+    _regime_gate_blocked = False
+    _regime_gate_reason  = ""
+    if enable_regime_gate and regime_class["regime"] == "MARGINAL":
+        _regime_gate_blocked = True
+        _regime_gate_reason  = (
+            f"REGIME_GATE: ADX {regime_class['adx']} — MARGINAL trend blocked. "
+            f"Waiting for ADX > 22 before entry."
+        )
+
+    if regime_class["block"] or _regime_gate_blocked:
+        # Pick the highest-scoring alternative signal (T16 reversal, 1h MR, or 4h MR)
         _alt = max(
-            [r for r in [_rev, _mr] if r.get("ok")],
+            [r for r in [_rev, _mr, _mr_4h] if r.get("ok")],
             key=lambda r: r["score"],
             default=None,
         )
-        if _alt:
+        if _alt and not _regime_gate_blocked:
+            _sent_block = (
+                apply_sentiment_gate(_alt["side"], fng_score)
+                if enable_sentiment_filter else None
+            )
+            if _sent_block:
+                return {
+                    "ok": False, "blocked": _sent_block,
+                    "signal": "BLOCKED", "score": 0.0, "breakdown": {},
+                    "side": None, "adaptive_strictness": adaptive_strictness,
+                    "market_regime": regime_class["regime"],
+                }
             return {
                 "ok": True, "signal": _alt["signal_type"], "side": _alt["side"],
                 "score": _alt["score"], "grade": _alt["grade"],
@@ -956,9 +1098,10 @@ def _compute_signal_layers(
                 "market_regime": regime_class["regime"],
                 "adaptive_strictness": adaptive_strictness,
             }
+        _block_reason = _regime_gate_reason if _regime_gate_blocked else f"REGIME_{regime_class['regime']}: {regime_class['reason']}"
         return {
             "ok": False,
-            "blocked": f"REGIME_{regime_class['regime']}: {regime_class['reason']}",
+            "blocked": _block_reason,
             "signal": "BLOCKED", "score": 0.0, "breakdown": {},
             "side": None, "adaptive_strictness": adaptive_strictness,
             "market_regime": regime_class["regime"],
@@ -1042,6 +1185,11 @@ def _compute_signal_layers(
         # Cap: adaptive strictness may raise min_score by at most 0.07 above base.
         # Without the cap, 2.50× strictness pushed NEAR to 0.65 + 0.18 = 0.83 — too aggressive.
         p["min_score"]    = min(0.70, p["min_score"] + (s - 1) * 0.12)
+
+    # ── Step 2: Score floor — only entries with strong conviction pass ──
+    _sf = max(0.70 if enable_step2_score else 0.0, score_floor)
+    if _sf > 0:
+        p["min_score"] = max(p["min_score"], _sf)
 
     # Apply MARGINAL regime penalty — raises min_score so only strong signals fire
     p["min_score"] = min(0.92, p["min_score"] + regime_class["min_score_penalty"])
@@ -1276,12 +1424,17 @@ def _compute_signal_layers(
     # the EMA21 zone but the last candle is still bearish on a LONG setup,
     # the entry is not ready yet. Wait for a bullish close to confirm the bounce.
     against_trend_candle = pattern_name == "against_trend"
+    # Pattern gate: when enabled, also block micro candles and basic directional closes
+    # (bullish/bearish score 0.50) — only momentum or stronger patterns allowed.
+    _pat_gate_block = enable_pattern_gate and _raw_pat < 0.65 and not against_trend_candle
+    _entry_blocked = against_trend_candle or _pat_gate_block
     ent_reason = (
         f"RSI divergence noted — ignored in strong trend (ADX {adx:.0f}≥45)" if (div_detected and _strong_trend_adx)
         else f"RSI divergence — price at new extreme but RSI disagrees, trend may be weakening" if div_detected
         else f"Price {pb_pct*100:.1f}% from EMA21 — need <{p['pullback_max']*100:.1f}% to enter" if pullback_score == 0
         else f"RSI {rsi:.0f} outside entry zone {p['rsi_min']}–{p['rsi_max']}" if not rsi_in_range
         else f"Candle closed against trade direction — wait for {'bullish' if desired_side == 'LONG' else 'bearish'} close to confirm bounce" if against_trend_candle
+        else f"Pattern gate: {pattern_name} (score {_raw_pat:.2f}) — need momentum/inside_bar/hammer/engulfing to confirm entry" if _pat_gate_block
         else f"Candle pattern weak ({pattern_name}) — wait for pin bar or engulfing at EMA21" if pattern_score < 0.40
         else f"Weak bounce — reversal candle body too small vs prior opposing move" if struct_label == "WEAK_BOUNCE"
         else ""
@@ -1296,8 +1449,7 @@ def _compute_signal_layers(
         "rsi":                round(rsi or 0, 1),
         "rsi_range":          f"{p['rsi_min']}–{p['rsi_max']}",
         "rsi_divergence":     div_detected,
-        # against_trend is a hard fail regardless of RSI/pullback quality
-        "score": entry_score, "ok": entry_score > 0.25 and not against_trend_candle, "reason": ent_reason,
+        "score": entry_score, "ok": entry_score > 0.25 and not _entry_blocked, "reason": ent_reason,
     }
 
     # ── Layer 4: Momentum — candle alignment + volume confirmation ────────
@@ -1414,6 +1566,14 @@ def _compute_signal_layers(
     # then fell to the else-branch in _run_loop and fired as accidental Grade A.
     grade = "A" if total_score >= 0.78 else "B"
 
+    # Pattern boost: strong entry candle (hammer/engulfing/three_white_soldiers)
+    # upgrades Grade B → A for full position sizing. Score already confirmed
+    # by other layers — the pattern is a final high-conviction signal.
+    _pat_boosted = False
+    if enable_pattern_boost and grade == "B" and _raw_pat >= 0.85:
+        grade = "A"
+        _pat_boosted = True
+
     # ── 15m Multi-Timeframe Momentum Confirmation ─────────────────────────
     # DAY_TRADE and SWING: check 15m chart as a 3rd confirmation layer after
     # the 4h (regime/direction) and 1h (entry) both pass.
@@ -1450,6 +1610,23 @@ def _compute_signal_layers(
         "reason": "" if mtf_confirmed else "15m not confirmed — size reduced 15% for lower conviction",
     }
 
+    # ── Donchian direction gate (Step 1) ─────────────────────────────────────
+    # Only runs when enable_regime_gate=True. Checks that price is in the
+    # upper 35% (LONG) or lower 35% (SHORT) of its 20-bar channel.
+    # Prevents entries when price is stuck in the middle of a range.
+    if enable_regime_gate:
+        _dc_ok, _dc_reason = donchian_regime_gate(highs, lows, closes, desired_side, period=20)
+        breakdown["donchian"] = {"ok": _dc_ok, "reason": _dc_reason}
+    else:
+        breakdown["donchian"] = {"ok": True, "reason": ""}
+
+    # Donchian HTF filter: block entries that trade against the 4h trend direction
+    if enable_dc_filter and higher_klines:
+        _htf_ok, _htf_reason = donchian_htf_filter(higher_klines, desired_side, period=20)
+        breakdown["dc_htf"] = {"ok": _htf_ok, "reason": _htf_reason}
+    else:
+        breakdown["dc_htf"] = {"ok": True, "reason": ""}
+
     failed = [k for k, v in breakdown.items() if not v.get("ok") and k != "mtf_15m"]
     _score_below = round(total_score, 4) < round(min_score, 4)
     if failed or _score_below:
@@ -1470,6 +1647,18 @@ def _compute_signal_layers(
             "mtf_size_mult": mtf_size_mult,
         }
 
+    # Step 7: Sentiment gate — applied last so all other layers already confirmed
+    if enable_sentiment_filter:
+        _sent_block = apply_sentiment_gate(desired_side, fng_score)
+        if _sent_block:
+            return {
+                "ok": False, "blocked": _sent_block,
+                "signal": "BLOCKED", "score": 0.0, "breakdown": breakdown,
+                "side": desired_side, "atr_pct": atr_pct,
+                "market_regime": regime_class["regime"],
+                "adaptive_strictness": adaptive_strictness,
+            }
+
     return {
         "ok": True, "blocked": None,
         "signal": sig, "side": desired_side,
@@ -1483,6 +1672,7 @@ def _compute_signal_layers(
         "mtf_size_mult": mtf_size_mult,
         "strong_trend_override": strong_trend_override,
         "candle_pattern": pattern_name,
+        "pattern_boosted": _pat_boosted,
     }
 
 
@@ -1739,4 +1929,205 @@ def _candle_hour_utc(candle: dict) -> int:
         return datetime.fromisoformat(str(ts)).replace(tzinfo=timezone.utc).hour
     except Exception:
         return -1
+
+
+# ── Grid module (Step 4) ─────────────────────────────────────────────────────
+
+def compute_grid_signal(
+    highs: List[float],
+    lows: List[float],
+    closes: List[float],
+    atr: float,
+    adx: float,
+    dc_period: int = 20,
+    position_threshold_low: float = 0.15,
+    position_threshold_high: float = 0.85,
+    adx_breakout_threshold: float = 20.0,
+) -> Dict:
+    """
+    Grid entry signal for RANGING regime.
+
+    Entry:
+      - LONG  when price is in the bottom 15% of the Donchian channel
+      - SHORT when price is in the top 15% of the channel
+
+    TP  : channel midpoint
+    SL  : 1.5× ATR beyond the channel extreme (below lower for LONG, above upper for SHORT)
+
+    Breakout stop (invalidation before entry):
+      - ADX > adx_breakout_threshold → market is trending, skip grid entry
+
+    Returns dict with keys:
+      ok     : bool — whether a grid signal is valid right now
+      side   : "LONG" | "SHORT" | None
+      tp     : take-profit price
+      sl     : stop-loss price
+      reason : human-readable string
+      dc     : full Donchian channel dict (upper/lower/middle/position/trend)
+    """
+    if len(closes) < dc_period or atr is None or atr <= 0:
+        return {"ok": False, "side": None, "tp": None, "sl": None,
+                "reason": "NO_DATA", "dc": {}}
+
+    upper  = max(highs[-dc_period:])
+    lower  = min(lows[-dc_period:])
+    span   = upper - lower
+    middle = (upper + lower) / 2.0
+    price  = closes[-1]
+
+    if span <= 0:
+        return {"ok": False, "side": None, "tp": None, "sl": None,
+                "reason": "FLAT_CHANNEL", "dc": {}}
+
+    position = (price - lower) / span
+
+    dc = {
+        "upper":    round(upper, 6),
+        "lower":    round(lower, 6),
+        "middle":   round(middle, 6),
+        "position": round(position, 3),
+    }
+
+    # Breakout invalidation — ADX spiking means the range is breaking
+    if adx is not None and adx > adx_breakout_threshold:
+        return {"ok": False, "side": None, "tp": None, "sl": None,
+                "reason": f"ADX_BREAKOUT adx={adx:.1f}", "dc": dc}
+
+    if position <= position_threshold_low:
+        side = "LONG"
+        tp   = round(middle, 6)
+        sl   = round(lower - 1.5 * atr, 6)
+        reason = f"GRID_LONG pos={position:.2f} lower={lower:.4f}"
+    elif position >= position_threshold_high:
+        side = "SHORT"
+        tp   = round(middle, 6)
+        sl   = round(upper + 1.5 * atr, 6)
+        reason = f"GRID_SHORT pos={position:.2f} upper={upper:.4f}"
+    else:
+        return {"ok": False, "side": None, "tp": None, "sl": None,
+                "reason": f"MID_CHANNEL pos={position:.2f}", "dc": dc}
+
+    return {"ok": True, "side": side, "tp": tp, "sl": sl, "reason": reason, "dc": dc}
+
+
+# ── Donchian HTF filter (Donchian core) ──────────────────────────────────────
+
+def donchian_htf_filter(
+    higher_klines: List[Dict],
+    side: str,
+    period: int = 20,
+    long_cut: float = 0.35,
+    short_cut: float = 0.65,
+) -> tuple:
+    """
+    Daily/4h Donchian trend direction gate.
+
+    Blocks entries that trade against the higher-timeframe Donchian trend:
+      - LONG  blocked when HTF Donchian position < long_cut  (HTF downtrend)
+      - SHORT blocked when HTF Donchian position > short_cut (HTF uptrend)
+      - Mid-channel allows both directions
+
+    long_cut / short_cut default to 0.35 / 0.65 (the production values).
+    Pass different values only for plateau sensitivity testing.
+
+    Returns (allowed: bool, reason: str).
+    Not enough data → allow (don't block when we have no HTF view).
+    """
+    if not higher_klines or len(higher_klines) < period:
+        return True, ""
+
+    htf_highs  = [k["high"]  for k in higher_klines]
+    htf_lows   = [k["low"]   for k in higher_klines]
+    htf_closes = [k["close"] for k in higher_klines]
+
+    upper  = max(htf_highs[-period:])
+    lower  = min(htf_lows[-period:])
+    span   = upper - lower
+
+    if span <= 0:
+        return True, ""
+
+    position = (htf_closes[-1] - lower) / span
+
+    if side == "LONG" and position < long_cut:
+        return False, f"DC_HTF_BLOCK LONG vs HTF-DOWN pos={position:.2f}"
+    if side == "SHORT" and position > short_cut:
+        return False, f"DC_HTF_BLOCK SHORT vs HTF-UP pos={position:.2f}"
+
+    return True, f"DC_HTF_OK pos={position:.2f}"
+
+
+# ── Grid v2 ────────────────────────────────────────────────────────────────────
+
+def compute_grid_v2_band(
+    highs:          List[float],
+    lows:           List[float],
+    closes:         List[float],
+    atr:            float,
+    adx:            float,
+    n_candles:      int   = 4,
+    adx_threshold:  float = 15.0,
+    step_atr_mult:  float = 0.50,
+    min_fee_rt:     float = 0.0015,   # one round-trip (bybit taker+slippage ~0.075%×2)
+) -> Dict:
+    """
+    Grid v2 ranging detector.
+
+    Entry condition:
+      • adx < adx_threshold  (market is not trending)
+      • last n_candles completed candle closes all inside [band_low, band_high]
+      • band span > 3× step  (enough room for at least one level each side)
+
+    Returns dict:
+      ok          bool    — True if grid condition met
+      band_high   float
+      band_low    float
+      midpoint    float
+      step_pct    float   — max(atr×step_atr_mult, 3×round-trip-fee) / close_price
+      reason      str
+    """
+    if len(highs) < n_candles + 1 or atr <= 0:
+        return {"ok": False, "reason": "insufficient_data"}
+
+    if adx >= adx_threshold:
+        return {"ok": False, "reason": f"adx_too_high adx={adx:.1f}"}
+
+    # Band = max high / min low of the last n_candles COMPLETED candles (exclude current)
+    window_h = highs[-(n_candles + 1):-1]
+    window_l = lows[-(n_candles + 1):-1]
+    window_c = closes[-(n_candles + 1):-1]
+    band_high = max(window_h)
+    band_low  = min(window_l)
+
+    # All closes must be inside the band (price trapped, not just wicked)
+    for c in window_c:
+        if c > band_high or c < band_low:
+            return {"ok": False, "reason": "price_outside_band"}
+
+    current_close = closes[-1]
+    if current_close > band_high or current_close < band_low:
+        return {"ok": False, "reason": "current_close_outside_band"}
+
+    span = band_high - band_low
+    if span <= 0:
+        return {"ok": False, "reason": "zero_span"}
+
+    midpoint = (band_high + band_low) / 2.0
+
+    # Step: larger of ATR-based or 3× round-trip fees
+    step_price = max(atr * step_atr_mult, current_close * 3.0 * min_fee_rt)
+    step_pct   = step_price / current_close
+
+    # Need at least 3× step of room (one level per side + buffer)
+    if span < 3.0 * step_price:
+        return {"ok": False, "reason": f"band_too_narrow span={span:.4f} step={step_price:.4f}"}
+
+    return {
+        "ok":         True,
+        "band_high":  band_high,
+        "band_low":   band_low,
+        "midpoint":   midpoint,
+        "step_pct":   step_pct,
+        "reason":     f"grid_ok adx={adx:.1f} span={span:.4f}",
+    }
 

@@ -11,6 +11,7 @@ import base64
 import hashlib
 import hmac
 import os
+import random
 import secrets
 import smtplib
 import threading
@@ -46,6 +47,16 @@ auth_router = APIRouter(tags=["auth"])
 # ── Local helpers ──────────────────────────────────────────────────────────────
 def _now_utc_str() -> str:
     return datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _generate_account_number(cur) -> str:
+    """Generate a unique 6-digit account number. cur must be an open DB cursor."""
+    for _ in range(50):
+        num = str(random.randint(100000, 999999))
+        cur.execute("SELECT 1 FROM users WHERE account_number = %s", (num,))
+        if not cur.fetchone():
+            return num
+    return str(random.randint(1000000, 9999999))
 
 
 _ADMIN_FORCE_RESET_TOKEN = os.getenv("ADMIN_FORCE_RESET_TOKEN", "")
@@ -209,9 +220,10 @@ def signup(request: Request, payload: SignupIn):
         cur.execute("SELECT email FROM users WHERE email = %s", (email,))
         if cur.fetchone():
             raise HTTPException(status_code=400, detail="User already exists")
+        acct_num = _generate_account_number(cur)
         cur.execute(
-            "INSERT INTO users(email, password_hash, created_at) VALUES(%s, %s, %s)",
-            (email, hash_pw(payload.password), _now_utc_str()),
+            "INSERT INTO users(email, password_hash, created_at, account_number) VALUES(%s, %s, %s, %s)",
+            (email, hash_pw(payload.password), _now_utc_str(), acct_num),
         )
         conn.commit()
 
@@ -589,9 +601,10 @@ def admin_force_reset(payload: AdminForceResetIn):
         cur.execute("SELECT email FROM users WHERE email=%s", (email,))
         u = cur.fetchone()
         if not u:
+            acct_num = _generate_account_number(cur)
             cur.execute(
-                "INSERT INTO users(email, password_hash, created_at) VALUES(%s,%s,%s)",
-                (email, hash_pw(payload.new_password), _now_utc_str()),
+                "INSERT INTO users(email, password_hash, created_at, account_number) VALUES(%s,%s,%s,%s)",
+                (email, hash_pw(payload.new_password), _now_utc_str(), acct_num),
             )
         else:
             cur.execute("UPDATE users SET password_hash=%s WHERE email=%s", (hash_pw(payload.new_password), email))

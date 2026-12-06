@@ -4,6 +4,7 @@ import asyncio
 import gc
 import json
 import os
+import random
 import secrets
 import time
 import threading
@@ -42,10 +43,12 @@ from indicators import (
     get_market_regime, check_weekly_trend,
     check_pullback_entry, check_volume_hour_confirmed,
     get_pattern_exec_params,
+    compute_grid_signal,
 )
 from coin_params import get_coin_params
 from mode_params import get_mode_config, get_style_config
 from data_feeds import _fetch_btc_weekly_candles, _fetch_economic_calendar
+from sentiment import get_live_fng
 from auth_helpers import require_user, require_admin, ADMIN_EMAILS
 from user_state import (
     encrypt_key, decrypt_key, mask_key,
@@ -95,13 +98,25 @@ from routes_portfolio import portfolio_router
 from routes_engine import engine_router
 
 # ── Engine feature flags ───────────────────────────────────────────────────────
-# MR_4H_GATE: backtest Sharpe delta = -0.29 on corrected baseline — OFF
-# PAT_EXEC:   backtest Sharpe delta = -0.76 on corrected baseline — OFF
-# T18:        backtest Sharpe delta = -0.22 on corrected baseline — OFF
+# MR_4H_GATE:    backtest Sharpe delta = -0.29 on corrected baseline — OFF
+# PAT_EXEC:      backtest Sharpe delta = -0.76 on corrected baseline — OFF
+# T18:           backtest Sharpe delta = -0.22 on corrected baseline — OFF
+# REGIME_GATE:   Step 1 — Donchian + MARGINAL block — OFF until backtest validates
 # TRAIL + CHOPPY_TRAIL are always active (built into the exit loop, +0.25 combined)
-ENABLE_MR_4H_GATE = False
-ENABLE_PAT_EXEC   = False
-ENABLE_T18        = False
+ENABLE_MR_4H_GATE   = False
+ENABLE_PAT_EXEC     = False
+ENABLE_T18          = False
+ENABLE_REGIME_GATE  = False  # Step 1: set True only after backtest passes
+ENABLE_E2           = False  # Step 8: set True only after backtest passes
+ENABLE_STEP2_SCORE  = False  # Step 2: set True only after backtest passes
+ENABLE_GRADE_B_ALL  = True   # Option 3: all trades use Grade B T1/T2 exits regardless of signal grade
+ENABLE_GRID_MODULE  = False  # Step 4: ranging-only grid entries (Donchian channel, breakout stop)
+ENABLE_DC_FILTER    = True   # Donchian core: daily/4h trend direction gate (block against HTF trend) — DEPLOYED MAIN 2026-11-25
+ENABLE_GRID_V2      = False  # Grid v2: multi-level mean-reversion grid for RANGING markets (backtest only)
+ENABLE_MR_4H_SIGNAL      = False  # 4h MR variant: replace 1h MR with 4h BB/RSI signal (PASSED backtest 2026-11-14)
+ENABLE_SENTIMENT_FILTER  = False  # Step 7: F&G extreme gate (FAILED backtest 2026-11-14)
+ENABLE_PATTERN_GATE      = False  # Pattern confirmation: require momentum/hammer/engulfing+ to fire (backtest pending)
+ENABLE_PATTERN_BOOST     = False  # Pattern boost: upgrade Grade B→A on strong patterns (backtest pending)
 # ──────────────────────────────────────────────────────────────────────────────
 
 import sentry_sdk
@@ -565,6 +580,37 @@ def init_db() -> None:
 
         _set_default("signup_enabled", "true")
         _set_default("seat_capacity", "50")
+
+        # equity_adjustments — deposits tracked separately to keep equity curve and win-rate clean
+        cur.execute(f"""
+        CREATE TABLE IF NOT EXISTS equity_adjustments (
+            id            {_serial},
+            email         TEXT NOT NULL,
+            type          TEXT NOT NULL DEFAULT 'deposit',
+            amount        REAL NOT NULL,
+            equity_before REAL NOT NULL,
+            equity_after  REAL NOT NULL,
+            note          TEXT NOT NULL DEFAULT '',
+            created_at    TEXT NOT NULL,
+            created_by    TEXT NOT NULL
+        )
+        """)
+        cur.execute("CREATE INDEX IF NOT EXISTS ix_eq_adj_email ON equity_adjustments(email, created_at DESC)")
+
+        # account_number — unique 6-digit ID per user
+        cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS account_number TEXT DEFAULT NULL")
+        cur.execute("SELECT email FROM users WHERE account_number IS NULL")
+        _users_no_num = [r["email"] for r in cur.fetchall()]
+        for _uemail in _users_no_num:
+            for _retry in range(50):
+                _num = str(random.randint(100000, 999999))
+                cur.execute("SELECT 1 FROM users WHERE account_number = %s", (_num,))
+                if not cur.fetchone():
+                    cur.execute(
+                        "UPDATE users SET account_number = %s WHERE email = %s AND account_number IS NULL",
+                        (_num, _uemail),
+                    )
+                    break
 
         conn.commit()
 
@@ -2137,6 +2183,21 @@ class AutoRunner:
                     outcome = "E1_STALL"
                     final_move = _e1_pnl
 
+                # ── E2: Score-scaled time exit — max hold time by signal strength ──
+                # Weak signals get a shorter leash; strong signals get more time.
+                # Only fires if E1 hasn't already triggered.
+                if outcome != "E1_STALL" and ENABLE_E2:
+                    _e2_score = float(pt.get("score_open", 0.65))
+                    _e2_max = 30 if _e2_score >= 0.80 else (22 if _e2_score >= 0.70 else 15)
+                    if candles_held_so_far >= _e2_max:
+                        self.log(
+                            f"E2 TIME EXIT: {side} @ {entry:.4f} | "
+                            f"score={_e2_score:.2f} max={_e2_max}c held={candles_held_so_far}c "
+                            f"pnl={_e1_pnl*100:+.3f}% — time budget exhausted."
+                        )
+                        outcome = "E2_TIME"
+                        final_move = _e1_pnl
+
                 # ── Momentum Scaling (Pyramiding) — Grade A only, both paper and real ──
                 # Scale into winning positions in two stages.
                 # Guards: in profit, drawdown < 7%, strictness ≤ 1.10.
@@ -2238,9 +2299,9 @@ class AutoRunner:
                                     else:
                                         self.log(f"TRAIL ERROR: Retry also failed — {_tr_err}. Manual check needed for {self.symbol}.")
 
-                if outcome != "E1_STALL":
+                if outcome not in ("E1_STALL", "E2_TIME"):
                     return None
-                # E1_STALL falls through to close at current price
+                # E1_STALL / E2_TIME falls through to close at current price
 
         # Use the actual SL/TP price for display and DB when those levels were hit,
         # not the raw candle close — otherwise exit price and PnL are inconsistent.
@@ -2566,6 +2627,12 @@ class AutoRunner:
         _candles_open = int((time.time() - _open_ts) / self.interval_sec) if _open_ts and self.interval_sec > 0 else 0
         _opened_at = datetime.utcfromtimestamp(_open_ts).strftime("%Y-%m-%dT%H:%M:%SZ") if _open_ts else ""
         _closed_at = datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")
+        _bd_raw = pt.get("breakdown_open") or self.last_breakdown or {}
+        _bd_slim = {
+            k: {"ok": v.get("ok"), "reason": v.get("reason", "")}
+            for k, v in _bd_raw.items()
+            if isinstance(v, dict) and "ok" in v
+        } if _bd_raw else None
         log_trade_outcome(
             email=self.email, symbol=self.symbol, side=side, mode=mode,
             trade_style=self.trade_style, grade=grade_label,
@@ -2587,6 +2654,7 @@ class AutoRunner:
             candles_open=_candles_open,
             opened_at=_opened_at, closed_at=_closed_at,
             consecutive_wins_before=self.consecutive_wins,
+            breakdown_json=_bd_slim,
         )
 
         return equity_after
@@ -2612,7 +2680,7 @@ class AutoRunner:
             self.log(f"Error fetching price for trade evaluation: {e}")
             return
 
-        still_open: List[Dict] = list(self.pending_trades)
+        still_open: List[Dict] = list(self.pending_trades)  # default: keep all if try fails
         try:
             still_open = []
             t1_won = False
@@ -2679,6 +2747,7 @@ class AutoRunner:
 
         finally:
             # Always update pending_trades — prevents closed trades re-closing on next tick
+            # if an unexpected error occurs mid-loop after some trades were already processed.
             self.pending_trades = still_open
 
     def _get_weekly_btc_candles(self) -> List[Dict]:
@@ -2769,13 +2838,45 @@ class AutoRunner:
             _weekly_btc, _cur_adx or 0.0, self.is_parabolic
         )
 
-        # RANGING = no trades at all
-        if self.global_regime == "RANGING":
+        # RANGING = no directional trades; grid module may still fire if enabled
+        if self.global_regime == "RANGING" and not ENABLE_GRID_MODULE:
             return {
                 "ok": False,
                 "blocked": "REGIME_RANGING: ADX too low — market ranging, no trades",
                 "signal": "BLOCKED", "score": 0.0, "breakdown": {},
                 "side": None, "market_regime": "RANGING",
+            }
+
+        # Grid module: mean-reversion entries at Donchian extremes during RANGING
+        if self.global_regime == "RANGING" and ENABLE_GRID_MODULE:
+            _atr_val = _atr(_highs, _lows, _closes, 14)
+            _grid = compute_grid_signal(
+                _highs, _lows, _closes,
+                atr=_atr_val,
+                adx=_cur_adx or 0.0,
+            )
+            if not _grid["ok"]:
+                return {
+                    "ok": False,
+                    "blocked": f"GRID_NO_ENTRY: {_grid['reason']}",
+                    "signal": "BLOCKED", "score": 0.0, "breakdown": {},
+                    "side": None, "market_regime": "RANGING",
+                }
+            return {
+                "ok": True,
+                "signal": f"GRID_{_grid['side']}",
+                "side": _grid["side"],
+                "score": 0.70,
+                "grade": "B",
+                "blocked": None,
+                "breakdown": {"grid": {"ok": True, "reason": _grid["reason"]}},
+                "atr_pct": (_atr_val / _closes[-1]) if (_atr_val and _closes) else 0.0,
+                "market_regime": "RANGING",
+                "grid_tp": _grid["tp"],
+                "grid_sl": _grid["sl"],
+                "grid_dc": _grid["dc"],
+                "mtf_confirmed": False,
+                "mtf_size_mult": 1.0,
             }
 
         # ── Change 7: Economic calendar block ────────────────────────────────
@@ -2841,6 +2942,15 @@ class AutoRunner:
             symbol=self.symbol,
             daily_klines=daily_klines or None,
             enable_mr_4h_gate=ENABLE_MR_4H_GATE,
+            enable_regime_gate=ENABLE_REGIME_GATE,
+            enable_step2_score=ENABLE_STEP2_SCORE,
+            enable_dc_filter=ENABLE_DC_FILTER,
+            enable_mr_signal=(not ENABLE_MR_4H_SIGNAL),  # OFF when 4h MR takes over
+            enable_mr_4h_signal=ENABLE_MR_4H_SIGNAL,
+            enable_sentiment_filter=ENABLE_SENTIMENT_FILTER,
+            fng_score=get_live_fng() if ENABLE_SENTIMENT_FILTER else None,
+            enable_pattern_gate=ENABLE_PATTERN_GATE,
+            enable_pattern_boost=ENABLE_PATTERN_BOOST,
         )
 
         # Enforce side restriction from weekly filter or parabolic regime
@@ -3813,7 +3923,7 @@ class AutoRunner:
                                 f"× btc={_btc_mult:.2f} × fund={_fund_mult:.2f} "
                                 f"= {size_pct*100:.1f}% → ${usdt_size:.2f}"
                             )
-                            if grade == "B":
+                            if grade == "B" or ENABLE_GRADE_B_ALL:
                                 # Real Grade B: entry + two partial reduceOnly TP limit orders
                                 real_b_result = place_real_grade_b_order(
                                     email=self.email, symbol=self.symbol, side=desired_side,
@@ -3879,8 +3989,10 @@ class AutoRunner:
                             "atr_pct_open":   self.last_atr_pct,
                             "adx_at_open":    self.last_adx,
                             "pat_trail_mult": _pat_trail_mult,
+                            "breakdown_open": self.last_breakdown or {},
                         }
-                        if grade == "B":
+                        if grade == "B" or ENABLE_GRADE_B_ALL:
+                            _gb_sig_lbl = "" if grade == "B" else f" [Option3 sig={grade}]"
                             self.pending_trades = [
                                 {**base_trade, "grade": "B", "size_mult": 0.60, "tp_mult": 1.00,
                                  "is_primary": True,  "label": "T1",
@@ -3892,7 +4004,7 @@ class AutoRunner:
                                  "t2_sl_id": None,
                                  "t2_qty": real_b_result.get("t2_qty")},
                             ]
-                            self.log(f"TRADE OPENED Grade B REAL ({desired_side}) @ {entry_price:.4f} | T1 60%+100%TP T2 40%+100%TP+BE | score={self.last_score:.2f}")
+                            self.log(f"TRADE OPENED Grade B REAL ({desired_side}) @ {entry_price:.4f} | T1 60%+100%TP T2 40%+100%TP+BE | score={self.last_score:.2f}{_gb_sig_lbl}")
                         else:
                             _real_t18   = self._scaling_enabled and self.signal_type not in ("MEAN_REVERSION", "REVERSAL")
                             _real_init_sm = round(0.70 * _mtf_sm if _real_t18 else 1.00 * _mtf_sm, 4)
@@ -3923,7 +4035,7 @@ class AutoRunner:
 
                         # ── Place SL — Grade B: two separate stops (T1+T2 independent)
                         #              Grade A: single position-level SL ──────────────
-                        if grade == "B":
+                        if grade == "B" or ENABLE_GRADE_B_ALL:
                             _b_ex    = real_b_result["ex"]
                             _b_ex_id = real_b_result["ex_id"]
                             _b_sl    = real_b_result["sl_price"]
@@ -4028,16 +4140,18 @@ class AutoRunner:
                             "atr_pct_open": self.last_atr_pct,
                             "adx_at_open":  self.last_adx,
                             "pat_trail_mult": _pat_trail_mult,
+                            "breakdown_open": self.last_breakdown or {},
                         }
                         _mtf_label = "" if res.get("mtf_confirmed", True) else f" | 15m unconfirmed→size {_mtf_sm*100:.0f}%"
-                        if grade == "B":
+                        if grade == "B" or ENABLE_GRADE_B_ALL:
+                            _gb_sig_lbl = "" if grade == "B" else f" [Option3 sig={grade}]"
                             self.pending_trades = [
                                 {**base_trade, "grade": "B", "size_mult": round(0.60 * _mtf_sm, 4), "tp_mult": 1.00,
                                  "is_primary": True,  "label": "T1"},
                                 {**base_trade, "grade": "B", "size_mult": round(0.40 * _mtf_sm, 4), "tp_mult": 1.00,
                                  "is_primary": False, "label": "T2", "breakeven_after_t1": True},
                             ]
-                            self.log(f"TRADE OPENED Grade B ({desired_side}) @ {entry_price:.4f} | T1 60%+100%TP, T2 40%+100%TP+BE | score={self.last_score:.2f}{_mtf_label}")
+                            self.log(f"TRADE OPENED Grade B ({desired_side}) @ {entry_price:.4f} | T1 60%+100%TP, T2 40%+100%TP+BE | score={self.last_score:.2f}{_mtf_label}{_gb_sig_lbl}")
                         else:
                             # Scaling enabled: open at 70% to allow scale-ins. Builds to 100% on winners.
                             # MR/REVERSAL skip T18 — they enter at 100% (no scale-in needed).
